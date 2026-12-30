@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
-from typing import Any
 
 from homeassistant.components.number import (
     NumberDeviceClass,
@@ -415,7 +414,7 @@ class SeplosBMSNumber(CoordinatorEntity[SeplosBMSCoordinator], NumberEntity):
             raw_int,
         )
 
-        is_v2 = getattr(self.coordinator._device, "uuid_tx", lambda: "fff2")() == "ff02"
+        is_v2 = self.coordinator.is_v2
         if is_v2:
             # V2 protocol: CID2_SetPara (0x49)
             # data: [para_index (1 byte), val_high, val_low]

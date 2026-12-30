@@ -120,3 +120,28 @@ logger:
 
 Puis rechargez la configuration des logs ou redémarrez Home Assistant.
 
+
+---
+
+## Version 1.1.4 — compatibilité aiobmsble 1.x
+
+Cette version utilise **aiobmsble 1.0.1**, avec une dépendance figée pour éviter
+qu'une future rupture d'API bloque le chargement de l'intégration. Elle adapte
+la découverte Bluetooth, les lectures, les températures typées, les états MOSFET
+et les commandes aux nouveaux accès GATT. Les identifiants des entités et les
+configurations existantes sont conservés. Les alarmes détaillées utilisent
+les catégories décodées par la bibliothèque pour chaque protocole V2/V3.
+
+Après la mise à jour des fichiers de l'intégration, redémarrez Home Assistant
+pour charger le code et installer les dépendances. Il n'est pas nécessaire de
+supprimer puis recréer l'intégration.
+
+### Tests de compatibilité
+
+Les tests utilisent Python 3.14, Home Assistant 2026.12.4 et aiobmsble 1.0.1.
+Les échanges Bluetooth sont simulés ; une validation sur le BMS réel reste nécessaire.
+
+```bash
+python -m pip install -r requirements-test.txt
+python -m pytest -q
+```

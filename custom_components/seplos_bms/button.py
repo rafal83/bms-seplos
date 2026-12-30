@@ -84,7 +84,7 @@ class SeplosBMSZeroCalibrationButton(
     async def async_press(self) -> None:
         """Handle zero calibration."""
         _LOGGER.info("%s: Running Zero Current Calibration", self.coordinator.name)
-        is_v2 = getattr(self.coordinator._device, "uuid_tx", lambda: "fff2")() == "ff02"
+        is_v2 = self.coordinator.is_v2
         if is_v2:
             # V2: CID2_Adjust (0x48), zero current index 0, value 0
             await self.coordinator.async_write_v2_command(0x48, bytes([0x00, 0x00, 0x00]))
@@ -115,7 +115,7 @@ class SeplosBMSSyncClockButton(
         """Handle clock synchronization."""
         now = datetime.now()
         _LOGGER.info("%s: Synchronizing BMS clock to %s", self.coordinator.name, now.isoformat())
-        is_v2 = getattr(self.coordinator._device, "uuid_tx", lambda: "fff2")() == "ff02"
+        is_v2 = self.coordinator.is_v2
 
         # Format: [year (since 2000), month, day, hour, minute, second]
         clock_bytes = bytes([
@@ -160,7 +160,7 @@ class SeplosBMSResetButton(
     async def async_press(self) -> None:
         """Handle BMS reset."""
         _LOGGER.warning("%s: Sending BMS Reset / Restart command", self.coordinator.name)
-        is_v2 = getattr(self.coordinator._device, "uuid_tx", lambda: "fff2")() == "ff02"
+        is_v2 = self.coordinator.is_v2
         if is_v2:
             # V2 TeleCtrl CID2 = 0x47 with reset bit (bit 5: Restore factory / reset)
             await self.coordinator.async_write_v2_command(0x47, bytes([0x20]))
