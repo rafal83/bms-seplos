@@ -13,12 +13,11 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import ALARM_BITS, DOMAIN
+from .const import DOMAIN
 from .coordinator import SeplosBMSCoordinator
 
 PARALLEL_UPDATES = 0
@@ -178,14 +177,9 @@ class SeplosBMSBinarySensor(
         """Return active alarms as attributes if problem sensor."""
         if self.entity_description.key == "has_problem":
             problem_code = self.coordinator.data.get("problem_code", 0)
-            active_alarms = [
-                desc
-                for bit, desc in ALARM_BITS.items()
-                if problem_code and (problem_code & bit)
-            ]
             return {
                 "problem_code_raw": hex(problem_code) if problem_code else 0,
-                "active_alarms": active_alarms,
+                "active_alarms": self.coordinator.data.get("active_alarms"),
             }
         return None
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
@@ -125,7 +124,7 @@ class SeplosBMSProtocolSelect(
             code,
         )
 
-        is_v2 = getattr(self.coordinator._device, "uuid_tx", lambda: "fff2")() == "ff02"
+        is_v2 = self.coordinator.is_v2
         if is_v2:
             # V2: CID2_SetCanProtocol (0x4B) or CID2_Set485Protocol (0x4C)
             cmd = 0x4B if self._is_can else 0x4C

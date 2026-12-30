@@ -10,8 +10,9 @@ import logging
 from time import monotonic
 from typing import Any
 
-from aiobmsble import BMSSample
+from aiobmsble import BMSError, BMSSample, PrbType, Severity, TSKind
 from aiobmsble.basebms import BaseBMS
+from aiobmsble.plugin import crc_modbus, crc_xmodem
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 
@@ -76,14 +77,19 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             identifiers={(DOMAIN, self._mac), (BLUETOOTH_DOMAIN, self._mac)},
             connections={(CONNECTION_BLUETOOTH, self._mac)},
             name=self.device_name,
-            manufacturer=self._device.INFO.get("default_manufacturer", "Seplos"),
-            model=self._device.INFO.get("default_model", "Smart BMS"),
+            manufacturer=self._device.INFO.get("manufacturer", "Seplos"),
+            model=self._device.INFO.get("model", "Smart BMS"),
         )
 
         if service_info := async_last_service_info(
             self.hass, address=self._mac, connectable=True
         ):
             _LOGGER.debug("%s: Initial advertisement: %s", self.name, service_info.as_dict())
+
+    @property
+    def is_v2(self) -> bool:
+        """Return whether the selected aiobmsble plugin uses Seplos V2."""
+        return self._device.bms_type() == "seplos_v2_bms"
 
     @property
     def rssi(self) -> int | None:
@@ -139,9 +145,9 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     DeviceInfo(
                         name=bms_info.get("name") or self.device_name,
                         manufacturer=bms_info.get("manufacturer")
-                        or self._device.INFO.get("default_manufacturer", "Seplos"),
+                        or self._device.INFO.get("manufacturer", "Seplos"),
                         model=bms_info.get("model")
-                        or self._device.INFO.get("default_model", "Smart BMS"),
+                        or self._device.INFO.get("model", "Smart BMS"),
                         sw_version=bms_info.get("sw_version") or bms_info.get("fw_version"),
                         hw_version=bms_info.get("hw_version"),
                         model_id=bms_info.get("model_id"),
@@ -165,7 +171,7 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Note: We intentionally do NOT wrap this in asyncio.timeout.
             # aiobmsble manages its own internal timeouts. Wrapping in asyncio.timeout
             # cancels Bleak mid-flight and crashes the Linux/BlueZ BLE stack.
-            raw_sample: BMSSample | None = await self._device.async_update()
+            raw_sample: BMSSample | None = await self._device.update()
             if not raw_sample:
                 raise UpdateFailed(f"Aucune donnée valide reçue du BMS {self.address}")
 
@@ -177,7 +183,7 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             raise UpdateFailed(f"Timeout Bluetooth avec {self.address}") from err
 
-        except (BleakError, EOFError) as err:
+        except (BMSError, BleakError, EOFError) as err:
             rssi = self.rssi
             _LOGGER.warning(
                 "%s: Erreur communication BLE: %s (RSSI: %s dBm)",
@@ -261,67 +267,72 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 data["max_cell_number"] = valid_cells.index(max_v) + 1
             data["cell_count"] = len(cell_voltages)
 
-        # Températures détaillées
-        temp_values = data.get("temp_values")
-        if isinstance(temp_values, list) and temp_values:
-            temps: list[float] = []
-            for idx, t in enumerate(temp_values):
-                val: float | None = None
-                sensor_type = None
-                if hasattr(t, "value"):
-                    val = round(float(t.value), 1)
-                    sensor_type = getattr(t, "type", None)
-                elif isinstance(t, (int, float)):
-                    val = round(float(t), 1)
-                elif isinstance(t, dict) and "value" in t:
-                    val = round(float(t["value"]), 1)
+        # aiobmsble 1.x supplies typed temperatures and no longer computes a mean.
+        # Keep the integration's existing entity keys for dashboards/automations.
+        temperatures = data.get("temperatures", [])
+        if temperatures:
+            data["temperature"] = round(
+                sum(float(sensor) for sensor in temperatures) / len(temperatures), 1
+            )
+            cell_temps: list[float] = []
+            for sensor in temperatures:
+                value = round(float(sensor), 1)
+                if sensor.kind == TSKind.AMBIENT:
+                    data["temp_ambient"] = value
+                elif sensor.kind == TSKind.MOSFET:
+                    data["temp_mosfet"] = value
+                elif sensor.kind in {TSKind.CELL, TSKind.GENERIC}:
+                    cell_temps.append(value)
+                    if len(cell_temps) <= 4:
+                        data[f"temp_cell_{len(cell_temps)}"] = value
 
-                if val is not None:
-                    # Enregistrer par capteur individuel
-                    # Convention Seplos : 4 premiers = sondes cellules T1..T4, puis T_ambiante, puis T_mosfet
-                    if idx == 0:
-                        data["temp_cell_1"] = val
-                    elif idx == 1:
-                        data["temp_cell_2"] = val
-                    elif idx == 2:
-                        data["temp_cell_3"] = val
-                    elif idx == 3:
-                        data["temp_cell_4"] = val
-                    elif idx == 4 or (sensor_type and getattr(sensor_type, "name", "") == "AMBIENT"):
-                        data["temp_ambient"] = val
-                    elif idx == 5 or (sensor_type and getattr(sensor_type, "name", "") == "MOSFET"):
-                        data["temp_mosfet"] = val
-
-                    # Pour les sondes cellules (les 4 premières ou type CELL)
-                    if idx < 4:
-                        temps.append(val)
-
-            if temps:
-                data["temp_cell_min"] = min(temps)
-                data["temp_cell_max"] = max(temps)
-                data["temp_cell_avg"] = round(sum(temps) / len(temps), 1)
+            if cell_temps:
+                data["temp_cell_min"] = min(cell_temps)
+                data["temp_cell_max"] = max(cell_temps)
+                data["temp_cell_avg"] = round(sum(cell_temps) / len(cell_temps), 1)
 
         # Tension Bus (Bus Voltage)
         if "bus_voltage" not in data or data["bus_voltage"] is None:
             data["bus_voltage"] = data.get("voltage")
 
         # États binaires
-        data["charging_allowed"] = data.get("chrg_mosfet", False)
-        data["discharging_allowed"] = data.get("dischrg_mosfet", False)
+        data["chrg_mosfet"] = data.get("charge_mosfet")
+        data["dischrg_mosfet"] = data.get("discharge_mosfet")
+        data["charging_allowed"] = data["chrg_mosfet"]
+        data["discharging_allowed"] = data["dischrg_mosfet"]
         data["balancer_active"] = bool(data.get("balancer", 0))
         data["heater_active"] = bool(data.get("heater", False))
 
-        # Alarme générale & alarmes binaires détaillées
-        problem_code = data.get("problem_code", 0)
-        data["has_problem"] = bool(problem_code)
-        data["alarm_voltage_low"] = bool(problem_code & 0x0001)
-        data["alarm_voltage_high"] = bool(problem_code & 0x0002)
-        data["alarm_temp_low"] = bool(problem_code & 0x0004)
-        data["alarm_temp_high"] = bool(problem_code & 0x0008)
-        data["alarm_charge_overcurrent"] = bool(problem_code & 0x0010)
-        data["alarm_discharge_overcurrent"] = bool(problem_code & 0x0020)
-        data["alarm_cell_imbalance"] = bool(problem_code & 0x0040)
-        data["alarm_short_circuit"] = bool(problem_code & 0x0080)
+        # Vendor bit positions differ between V2/V3. Use the library's decoded
+        # categories, excluding informational operating states from alarms.
+        data["has_problem"] = data.get("problem")
+        problems = data.get("problems")
+        active = (
+            [problem for problem in problems if problem.level >= Severity.WARN]
+            if problems is not None else None
+        )
+        data["active_alarms"] = (
+            [problem.text for problem in active] if active is not None else None
+        )
+        alarm_types = {
+            "alarm_voltage_low": {PrbType.CELL_UV, PrbType.PACK_UV},
+            "alarm_voltage_high": {PrbType.CELL_OV, PrbType.PACK_OV},
+            "alarm_temp_low": {
+                PrbType.CHARGE_UT, PrbType.DISCHARGE_UT, PrbType.FET_UT, PrbType.SYSTEM_UT,
+            },
+            "alarm_temp_high": {
+                PrbType.CHARGE_OT, PrbType.DISCHARGE_OT, PrbType.FET_OT, PrbType.SYSTEM_OT,
+            },
+            "alarm_charge_overcurrent": {PrbType.CHARGE_OC},
+            "alarm_discharge_overcurrent": {PrbType.DISCHARGE_OC},
+            "alarm_cell_imbalance": {PrbType.CELL_IMBALANCE},
+            "alarm_short_circuit": {PrbType.SHORT_CIRCUIT},
+        }
+        for key, kinds in alarm_types.items():
+            data[key] = (
+                any(problem.kind in kinds for problem in active)
+                if active is not None else None
+            )
 
         return data
 
@@ -331,7 +342,6 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         payload = bytearray([device_id, 0x06])
         payload.extend(reg_addr.to_bytes(2, "big"))
         payload.extend(value.to_bytes(2, "big", signed=False))
-        from aiobmsble.basebms import crc_modbus
         crc = crc_modbus(payload)
         payload.extend(crc.to_bytes(2, "little"))
 
@@ -348,7 +358,6 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_write_v2_command(self, cmd: int, data: bytes = b"", address: int = 0x00) -> bool:
         """Write a command using Seplos V2 ASCII protocol."""
         # Seplos V2 frame format: [HEAD (~), CMD_VER (0x10), address, 0x46, cmd, len_high, len_low, ...data, crc_high, crc_low, TAIL (\r)]
-        from aiobmsble.basebms import crc_xmodem
         frame = bytearray([0x7E, 0x10, address, 0x46, cmd])
         frame.extend(len(data).to_bytes(2, "big", signed=False))
         frame.extend(data)
@@ -366,7 +375,7 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_set_switch(self, switch_key: str, state: bool) -> bool:
         """Set state of a MOSFET or function switch."""
-        is_v2 = getattr(self._device, "uuid_tx", lambda: "fff2")() == "ff02"
+        is_v2 = self.is_v2
         _LOGGER.info(
             "%s: Setting switch '%s' to %s (protocol: %s)",
             self.name,
@@ -421,7 +430,7 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         v2_bit_idx: int = 0,
     ) -> bool:
         """Set a configuration function switch / bit parameter in BMS."""
-        is_v2 = getattr(self._device, "uuid_tx", lambda: "fff2")() == "ff02"
+        is_v2 = self.is_v2
         _LOGGER.info(
             "%s: Setting function switch '%s' (coil 0x%04X) to %s",
             self.name,
@@ -441,7 +450,6 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             payload = bytearray([0x00, 0x05])
             payload.extend(coil_addr.to_bytes(2, "big"))
             payload.extend(val.to_bytes(2, "big"))
-            from aiobmsble.basebms import crc_modbus
             crc = crc_modbus(payload)
             payload.extend(crc.to_bytes(2, "little"))
             success = await self._async_send_raw(bytes(payload))
@@ -460,37 +468,38 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         expected_func: int,
         timeout: float = 3.5,
     ) -> bytes | None:
-        """Send a Modbus query and wait for the response frame holding BLE op lock."""
-        if not self._device.is_connected:
+        """Send a Modbus query with a temporary BLE notification subscription.
+
+        aiobmsble registers a bound callback at connection time. Changing the
+        Python method afterwards does not change the callback held by Bleak.
+        Serialize the exchange and restore the telemetry subscription afterwards.
+        """
+        async with self._device._op_lock:
             try:
                 await self._device._connect()
             except Exception as err:
                 _LOGGER.warning("%s: Non connecté pour envoyer la requête: %s", self.name, err)
                 return None
 
-        async with self._device._op_lock:
+            client = self._device._client
+            rx_uuid = self._device.GATT.rx
+            tx_uuid = self._device.GATT.tx
             rx_buf = bytearray()
             rx_done = asyncio.Event()
-            orig_handler = self._device._notification_handler
 
             def temp_handler(sender: Any, data: bytearray | bytes) -> None:
                 rx_buf.extend(data)
-                # Format réponse Modbus : [slave, func, byte_count, ...data, crc_l, crc_h]
                 if len(rx_buf) >= 3:
                     if rx_buf[1] == expected_func:
-                        byte_count = rx_buf[2]
-                        expected_len = byte_count + 5  # slave(1) + func(1) + count(1) + data + crc(2)
-                        if len(rx_buf) >= expected_len:
+                        if len(rx_buf) >= rx_buf[2] + 5:
                             rx_done.set()
-                    elif rx_buf[1] & 0x80:
-                        # Trame d'erreur Modbus : [slave, func | 0x80, err_code, crc_l, crc_h]
-                        if len(rx_buf) >= 5:
-                            rx_done.set()
+                    elif rx_buf[1] == expected_func | 0x80 and len(rx_buf) >= 5:
+                        rx_done.set()
 
-            self._device._notification_handler = temp_handler
             try:
-                tx_uuid = self._device.uuid_tx()
-                await self._device._client.write_gatt_char(tx_uuid, query_frame, response=False)
+                await client.stop_notify(rx_uuid)
+                await client.start_notify(rx_uuid, temp_handler)
+                await client.write_gatt_char(tx_uuid, query_frame, response=False)
                 await asyncio.wait_for(rx_done.wait(), timeout=timeout)
             except TimeoutError:
                 _LOGGER.debug("%s: Timeout requête Modbus: %s", self.name, query_frame.hex(" "))
@@ -499,11 +508,11 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.debug("%s: Erreur envoi requête Modbus %s: %s", self.name, query_frame.hex(" "), err)
                 return None
             finally:
-                self._device._notification_handler = orig_handler
+                if client.is_connected:
+                    await client.stop_notify(rx_uuid)
+                    await client.start_notify(rx_uuid, self._device._notification_handler)
 
-            # Valider la trame reçue
             if len(rx_buf) >= 5 and rx_buf[1] == expected_func:
-                from aiobmsble.basebms import crc_modbus
                 expected_len = rx_buf[2] + 5
                 frame = bytes(rx_buf[:expected_len])
                 calc_crc = crc_modbus(frame[:-2])
@@ -515,7 +524,7 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_fetch_bms_parameters(self) -> dict[str, Any]:
         """Read configuration parameters & function switches directly from BMS memory."""
-        is_v2 = getattr(self._device, "uuid_tx", lambda: "fff2")() == "ff02"
+        is_v2 = self.is_v2
         params: dict[str, Any] = {}
 
         if is_v2:
@@ -523,7 +532,6 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Pour Seplos V3 Modbus RTU
         _LOGGER.debug("%s: Lecture des tables SFA et SPA du BMS...", self.name)
-        from aiobmsble.basebms import crc_modbus
 
         # 1. Lecture SFA (Coils à l'adresse 0x1400, 80 bobines = 10 octets)
         sfa_query = bytearray([0x00, 0x01, 0x14, 0x00, 0x00, 0x50])
@@ -605,16 +613,11 @@ class SeplosBMSCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return params
 
     async def _async_send_raw(self, payload: bytes) -> bool:
-        """Safely send raw BLE frame holding op lock."""
-        try:
-            await self._device._connect()
-        except Exception as err:
-            _LOGGER.error("%s: Connect failed before sending command: %s", self.name, err)
-            return False
-
+        """Safely send a raw BLE frame holding aiobmsble's operation lock."""
         async with self._device._op_lock:
             try:
-                tx_uuid = self._device.uuid_tx()
+                await self._device._connect()
+                tx_uuid = self._device.GATT.tx
                 await self._device._client.write_gatt_char(tx_uuid, payload, response=False)
                 _LOGGER.debug("%s: BLE command sent successfully: %s", self.name, payload.hex(" "))
                 return True

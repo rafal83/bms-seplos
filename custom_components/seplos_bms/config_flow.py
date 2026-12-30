@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from aiobmsble.utils import bms_identify
+from aiobmsble.utils import identify
 import voluptuous as vol
 
 from homeassistant.components.bluetooth import (
@@ -49,13 +49,12 @@ async def async_identify_seplos(
     """Check if device is a Seplos BMS and identify module type."""
     # Try identifying via aiobmsble pattern matching first
     try:
-        bms_class = await bms_identify(discovery_info.advertisement, discovery_info.address)
-        if bms_class:
-            bms_mod = str(bms_class.get_bms_module())
-            if "seplos" in bms_mod.lower():
-                return True, bms_mod
+        bms_classes = await identify(discovery_info.advertisement, discovery_info.address)
+        for bms_class in bms_classes:
+            if bms_class.bms_type() in {"seplos_bms", "seplos_v2_bms"}:
+                return True, bms_class.__module__
     except Exception as err:
-        _LOGGER.debug("bms_identify failed for %s: %s", discovery_info.address, err)
+        _LOGGER.debug("BMS identification failed for %s: %s", discovery_info.address, err)
 
     # Fallback to local name & service UUID checks
     name = (discovery_info.name or "").strip()
@@ -258,15 +257,11 @@ class SeplosBMSConfigFlow(ConfigFlow, domain=DOMAIN):
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         """Get the options flow for this handler."""
-        return SeplosBMSOptionsFlow(config_entry)
+        return SeplosBMSOptionsFlow()
 
 
 class SeplosBMSOptionsFlow(OptionsFlow):
     """Handle options flow for Seplos BMS."""
-
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialize options flow."""
-        self.config_entry = config_entry
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None

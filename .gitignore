@@ -16,4 +16,11 @@ apk_extracted/
 *.txt
 *.py
 !custom_components/**
+!tests/**
+!requirements-test.txt
+
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
 

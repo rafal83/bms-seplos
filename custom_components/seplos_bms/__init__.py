@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 from aiobmsble import BMSConfig
 from aiobmsble.basebms import BaseBMS
 from aiobmsble.bms.seplos_bms import BMS as SeplosV3BMS
 from aiobmsble.bms.seplos_v2_bms import BMS as SeplosV2BMS
-from aiobmsble.utils import bms_cls
+from aiobmsble.utils import get_bms_cls
 from bleak.backends.device import BLEDevice
 
 from homeassistant.components import bluetooth
@@ -50,7 +49,7 @@ async def _resolve_bms_class(entry: ConfigEntry, ble_device: BLEDevice, hass: Ho
     bms_type = entry.data.get(CONF_TYPE)
     if bms_type:
         mod_name = bms_type.rsplit(".", 1)[-1]
-        resolved = await bms_cls(mod_name)
+        resolved = await get_bms_cls(mod_name)
         if resolved:
             return resolved
 
